@@ -1,0 +1,491 @@
+CREATE OR REPLACE PROCEDURE SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_LDT_MERGE_FRMWRK("PROCESS" VARCHAR, "PROJ_NAME" VARCHAR, "SRC_DATABASE" VARCHAR, "TAR_DATABASE" VARCHAR, "SRC_SCHEMA" VARCHAR, "TAR_SCHEMA" VARCHAR, "SRC_TABLE" VARCHAR, "TAR_TABLE" VARCHAR, "LOAD_TYPE" VARCHAR, "VALIDATION_FLAG" NUMBER(38,0) DEFAULT null, "IGNORE_COLS" ARRAY DEFAULT null)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS '# The Snowpark package is required for Python Worksheets. 
+# You can add more packages by selecting them using the Packages control and then importing them.
+
+import snowflake.snowpark as snowpark
+from snowflake.snowpark.functions import col, flatten, lit, expr, current_timestamp
+from snowflake.snowpark import Row
+import logging
+import traceback
+import sys
+
+
+def validate_src_data(session,etl_load_status_dict,src_database,src_schema,src_table,validation_flag):
+
+    """
+    Validates source staging table data and updates ETL load status.
+
+    Parameters:
+    -----------
+    session : snowflake.snowpark.Session
+        Snowpark session object for Snowflake interaction.
+    etl_load_status_dict : dict
+        Dictionary for tracking ETL status fields.
+    src_database : str
+        Source database name.
+    src_schema : str
+        Source schema name.
+    src_table : str
+        Source table name.
+    validation_flag : int
+        If 1, validate dependent batch ID; otherwise skip.
+
+    Returns:
+    --------
+    dict
+        Updated ETL load status dictionary with source record count and status.
+    """
+    
+
+    # Use the specified database and schema
+    session.sql(f"USE DATABASE {src_database}").collect()
+    session.sql(f"USE SCHEMA {src_schema}").collect()
+
+    try:
+
+        if validation_flag == 1:
+            
+            source_load_validation_query = f"""
+            SELECT CASE WHEN COALESCE((SELECT COUNT(*) FROM SRVC_INTGRTN_CTRL.PRCS_CONFIG.TBL_PRCS_EXEC_STATUS WHERE ETL_BATCH_ID = (SELECT MAX(ETL_BATCH_ID) FROM SRVC_INTGRTN_CTRL.PRCS_CONFIG.TBL_PRCS_EXEC_STATUS WHERE TGT_TBL_NAME = ''{src_table}'' AND STATUS = ''STG COMPLETED'') AND TGT_TBL_NAME = ''{src_table}'' AND STATUS = ''STG COMPLETED''),0) = 1
+            THEN COALESCE((SELECT MAX(ETL_BATCH_ID) FROM SRVC_INTGRTN_CTRL.PRCS_CONFIG.TBL_PRCS_EXEC_STATUS WHERE TGT_TBL_NAME = ''{src_table}'' AND STATUS = ''STG COMPLETED''),0)
+            ELSE 0
+            END AS DEPENDENT_BATCH_ID;"""
+    
+            source_load_validation = session.sql(source_load_validation_query).collect()
+    
+            dependent_batch_id = source_load_validation[0].asDict()[''DEPENDENT_BATCH_ID'']
+
+        else:
+
+            dependent_batch_id = 0
+
+
+        # Validate staging table data
+        stg_table_data_validation_query = f"""
+        SELECT COUNT(*) AS ROW_COUNT FROM {src_table};
+        """
+        
+        stg_table_data_validation = session.sql(stg_table_data_validation_query).collect()
+        src_row_count = stg_table_data_validation[0].asDict()[''ROW_COUNT'']
+        etl_load_status_dict[''SRC_RECORDSCOUNT''] = src_row_count
+   
+        if src_row_count > 0:
+                
+            stage_status = ''IN PROGRESS''
+            etl_load_status_dict[''STATUS''] = stage_status
+            etl_load_status_dict[''DEPENDENT_BATCH_ID''] = dependent_batch_id
+
+            # Update load status
+            insert_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict}, ''INSERT'')"
+            session.sql(insert_etl_loadstatus_query).collect()
+    
+            return etl_load_status_dict       
+                
+        else:
+            
+            stage_status = ''STG INCOMPLETE''
+            etl_load_status_dict[''STATUS''] = stage_status
+            error_message = stage_status
+            etl_load_status_dict[''ERROR_MESSAGE''] = error_message
+            etl_load_status_dict[''DEPENDENT_BATCH_ID''] = dependent_batch_id
+    
+            # Update load status with incomplete stage
+            insert_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict}, ''INSERT'')"
+            session.sql(insert_etl_loadstatus_query).collect()
+
+            return etl_load_status_dict
+    
+    
+    except Exception as e:
+
+        tb = traceback.extract_tb(sys.exc_info()[2])
+
+        # Get the last traceback entry (where the exception occurred)
+        filename, line_number, function_name, text = tb[-1]
+        
+        # Print the exception message and the line number
+        error_message = f"Exception: {e} on line {line_number}"
+        error_message = error_message.replace("''","")
+        
+        stage_status = ''FAILED''
+        etl_load_status_dict[''STATUS''] = stage_status
+        etl_load_status_dict[''ERROR_MESSAGE''] = error_message
+        etl_load_status_dict[''DEPENDENT_BATCH_ID''] = -1
+
+        # Update load status with error
+        insert_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict}, ''INSERT'')"
+        session.sql(insert_etl_loadstatus_query).collect()
+
+        return etl_load_status_dict
+    
+
+def extract_constraints(session, database, schema, table_name , etl_load_status_dict):
+    
+    """
+    Extracts the primary key columns for a specified table.
+
+    Parameters:
+    -----------
+    session : snowpark.Session
+        Snowpark session object used for executing SQL queries in Snowflake.
+    database : str
+        The name of the database where the table resides.
+    schema : str
+        The name of the schema where the table resides.
+    table_name : str
+        The name of the table for which primary keys are to be extracted.
+    etl_load_status_dict : dict
+        Dictionary holding the ETL load status details to be updated.
+
+    Returns:
+    --------
+    list
+        A list of primary key column names.
+
+    """
+
+    try:
+    
+        get_primary_keys_query = f"SHOW PRIMARY KEYS IN TABLE {database}.{schema}.{table_name}"
+        collected_data = session.sql(get_primary_keys_query).collect()
+        rows = [Row(**row.asDict()) for row in collected_data]
+        
+        get_primary_keys_df = session.createDataFrame(rows)
+        
+        get_primary_keys_df = get_primary_keys_df.select(expr("TABLE_NAME, COLUMN_NAME, KEY_SEQUENCE"))\\
+                    .filter(expr("COLUMN_NAME NOT IN (''EFFECTIVE_START_DATE'', ''EFFECTIVE_END_DATE'')"))\\
+                    .orderBy(expr("KEY_SEQUENCE"))
+        
+        get_primary_keys_str = get_primary_keys_df.select(
+            expr("LISTAGG(COLUMN_NAME, '','') WITHIN GROUP (ORDER BY KEY_SEQUENCE) AS PK_COLUMNS")).collect()[0].asDict()[''PK_COLUMNS'']
+        
+        return get_primary_keys_str.split('','')
+
+    except Exception as e:
+        
+        tb = traceback.extract_tb(sys.exc_info()[2])
+    
+        # Get the last traceback entry (where the exception occurred)
+        filename, line_number, function_name, text = tb[-1]
+        
+        # Print the exception message and the line number
+        error_message = f"Exception: {e} on line {line_number}"
+        
+        stage_status = ''FAILED''
+        etl_load_status_dict[''STATUS''] = stage_status
+        etl_load_status_dict[''ERROR_MESSAGE''] = ''Error While Extracting PK'' + error_message
+
+        update_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict},''UPDATE'')"
+
+        update_etl_loadstatus = session.sql(update_etl_loadstatus_query).collect()
+
+        logging.ERROR()
+
+
+def main(session: snowpark.Session,process,proj_name,src_database ,tar_database ,src_schema ,tar_schema ,src_table ,tar_table, load_type,validation_flag = None ,ignore_cols = None): 
+
+    """
+    Main function to handle ETL operations, such as SCD1, SCD2, and Append operations.
+
+    Parameters:
+    -----------
+    session : snowflake.snowpark.Session
+        Snowpark session object.
+    process : str
+        Name of the ETL process.
+    proj_name : str
+        Project name.
+    src_database : str
+        Source database name.
+    tar_database : str
+        Target database name.
+    src_schema : str
+        Source schema name.
+    tar_schema : str
+        Target schema name.
+    src_table : str
+        Source table name.
+    tar_table : str
+        Target table name.
+    load_type : str
+        Load type (''SCD1'', ''SCD2'', ''Append'', etc.).
+    validation_flag : int, optional
+        Flag to trigger dependency validation (default None).
+    ignore_cols : list, optional
+        Columns to ignore during hash computation (default None).
+
+    Returns:
+    --------
+    dict
+        A dictionary containing the status and details of the ETL process, including the number of records inserted, updated, or deleted.
+
+    Workflow:
+    ---------
+    1. Takes in the input parameters and checks the dependency based on the validation flag. 
+    2. Prepare a dictionary (`etl_load_status_dict`) to store ETL load status information.
+    3. Switch to the specified database and schema in Snowflake.
+    4. Extract primary key columns for the target table if `load_type` is ''SCD1'' or ''SCD2''.
+    5. Create a dynamic SQL query to fetch columns for insert and update operations.
+    6. If an exception occurs, log the error and update the ETL load status as ''FAILED''.
+    """
+    
+    proc_name = f"TSK_LDT_{tar_table.replace(''TBL_'','''')}"
+
+    etl_load_status_dict = {
+        ''PROCESS'': process,
+        ''PROJ_NAME'': proj_name,
+        ''PROC_NAME'': proc_name,
+        ''SRC_SERVER'': "NULL",
+        ''SRC_DB'': src_database,
+        ''SRC_SCHEMA'': src_schema,
+        ''SRC_TBL_NAME'': src_table,
+        ''SRC_RECORDSCOUNT'': "NULL",
+        ''TGT_SERVER'': "NULL",
+        ''TGT_DB'': tar_database,
+        ''TGT_SCHEMA'': tar_schema,
+        ''TGT_TBL_NAME'': tar_table,
+        ''STATUS'': "NULL",
+        ''ERROR_MESSAGE'': "NULL",
+        ''ETL_BATCH_ID'': "NULL",
+        ''DEPENDENT_BATCH_ID'': "NULL",
+        ''LOAD_TYPE'' : load_type
+    }
+
+    # Retrieve current account name
+    current_account_name = session.sql(''SELECT CURRENT_ACCOUNT() AS CURRENT_ACCOUNT_NAME;'').collect()
+    current_account_name = current_account_name[0].asDict()[''CURRENT_ACCOUNT_NAME'']
+    etl_load_status_dict[''SRC_SERVER''] = current_account_name
+    etl_load_status_dict[''TGT_SERVER''] = current_account_name
+
+    batch_id = session.sql("SELECT SRVC_INTGRTN_CTRL.PRCS_CONFIG.SEQ_ETL_BATCH_ID.nextval AS BATCH_ID").collect()
+    batch_id = batch_id[0].as_dict()[''BATCH_ID''] 
+
+    etl_load_status_dict[''ETL_BATCH_ID''] = batch_id
+        
+    etl_load_status_dict = validate_src_data(session,etl_load_status_dict,src_database,src_schema,src_table,validation_flag)
+
+    stage_status = etl_load_status_dict[''STATUS'']
+
+
+    session.sql(f"USE DATABASE {tar_database}").collect()
+    session.sql(f"USE SCHEMA {tar_schema}").collect() 
+
+
+    if stage_status == "IN PROGRESS":
+        
+        try:
+
+            if load_type in [''SCD1'',''SCD2'']:
+                # Extract primary key columns for the table
+                pks = extract_constraints(session, tar_database, tar_schema, tar_table, etl_load_status_dict)
+                source_surr_keys = '',''.join(["BAT." + x for x in pks])
+                target_surr_keys = '',''.join(["MAS." + x for x in pks])
+                join_keys = '' AND ''.join(["MAS.\\"" + x + "\\" = BAT.\\"" + x + "\\"" for x in pks])
+
+            
+            # Create dynamic update/insert columns for the respective tables
+            dynamic_columns_query = f"""
+                WITH COLUMN_LIST_TABLE AS (
+                    SELECT TABLE_NAME, CONCAT(''"'',COLUMN_NAME,''"'') AS COLUMN_NAME, ORDINAL_POSITION 
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = ''{tar_schema}'' AND TABLE_NAME = ''{tar_table}'' 
+                    AND COLUMN_NAME NOT IN (''ACTIVE_FLAG'', ''EFFECTIVE_START_DATE'', ''EFFECTIVE_END_DATE'', ''AUDIT_CREATED_DATETIME'',
+                    ''AUDIT_UPDATED_DATETIME'', ''AUDIT_CREATED_BY'', ''AUDIT_UPDATED_BY'', ''HASH_KEY'', ''ETL_BATCH_ID'')
+                )
+                SELECT 
+                    LISTAGG(COLUMN_NAME, '','') WITHIN GROUP (ORDER BY ORDINAL_POSITION) AS INSERT_COLUMNS, 
+                    LISTAGG(CONCAT(''BAT.'', COLUMN_NAME), '','') WITHIN GROUP (ORDER BY ORDINAL_POSITION) AS INSERT_VALUE_COLUMNS,
+                    LISTAGG(CONCAT(''MAS.'', COLUMN_NAME, '' = '', ''BAT.'', COLUMN_NAME), '','') WITHIN GROUP (ORDER BY ORDINAL_POSITION) AS UPDATE_COLUMNS 
+                FROM COLUMN_LIST_TABLE
+            """
+            
+            result_set = session.sql(dynamic_columns_query).collect()
+
+        
+            if load_type == ''SCD1'':
+                
+                """ SCD TYPE 1 """
+
+                insert_columns = result_set[0].asDict()[''INSERT_COLUMNS'']
+                insert_columns = insert_columns + ",AUDIT_CREATED_DATETIME" + ",AUDIT_CREATED_BY" + ",HASH_KEY" + ",ETL_BATCH_ID"
+                insert_value_columns = result_set[0].asDict()[''INSERT_VALUE_COLUMNS'']
+                insert_value_columns = insert_value_columns + ",CURRENT_TIMESTAMP()" + ",''ETL-I''" + ",BAT.HASH_KEY" + f",{batch_id}"
+
+                update_columns = result_set[0].asDict()[''UPDATE_COLUMNS'']
+                update_columns = update_columns + ",AUDIT_UPDATED_DATETIME = CURRENT_TIMESTAMP()" + ",AUDIT_UPDATED_BY = ''ETL-U''" + ",MAS.HASH_KEY = BAT.HASH_KEY" + f",MAS.ETL_BATCH_ID = {batch_id}"
+
+                hash_columns = result_set[0].asDict()[''INSERT_VALUE_COLUMNS'']
+
+                hash_columns = (
+                    '',''.join([
+                        col for col in hash_columns.split('','') 
+                        if col not in [x.replace(x, f''BAT."{x}"'') for x in ignore_cols]
+                    ]) 
+                    if ignore_cols is not None 
+                    else hash_columns
+                )
+
+                merge_query_scd1 = f"""
+                MERGE INTO {tar_database}.{tar_schema}.{tar_table} MAS
+                USING (
+                WITH STG_TABLE AS
+                (SELECT *,HASH({hash_columns}) AS HASH_KEY FROM {src_database}.{src_schema}.{src_table} BAT)
+                SELECT * FROM STG_TABLE) BAT
+                ON {join_keys}
+                WHEN MATCHED AND MAS.HASH_KEY != BAT.HASH_KEY THEN
+                    UPDATE SET {update_columns}
+                WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_value_columns});"""
+
+                merge_result = session.sql(merge_query_scd1).collect()
+                num_of_inserts = merge_result[0].asDict()[''number of rows inserted'']
+                num_of_updates = merge_result[0].asDict()[''number of rows updated'']
+                num_of_deletes = 0
+
+
+                etl_load_status_dict[''INS_TGT_RECORDSCOUNT''] = num_of_inserts
+                etl_load_status_dict[''UPD_TGT_RECORDSCOUNT''] = num_of_updates
+                etl_load_status_dict[''LOAD_TYPE''] = load_type
+                etl_load_status_dict[''STATUS''] = ''COMPLETED''
+                
+                
+    
+            elif load_type == ''SCD2'':
+            
+                """ SCD TYPE 2 """ 
+
+                insert_columns = result_set[0].asDict()[''INSERT_COLUMNS'']
+                insert_columns = insert_columns + ",ACTIVE_FLAG" + ",EFFECTIVE_START_DATE" + ",EFFECTIVE_END_DATE" + ",AUDIT_CREATED_DATETIME" + ",AUDIT_CREATED_BY" + ",HASH_KEY" + ",ETL_BATCH_ID"
+                insert_value_columns = result_set[0].asDict()[''INSERT_VALUE_COLUMNS'']
+                insert_value_columns = insert_value_columns + ",''Y''" + ",CURRENT_TIMESTAMP()" + ",TO_TIMESTAMP(''9999-12-31 23:59:59.999'')" + ",CURRENT_TIMESTAMP()" + ",''ETL-I''" +",BAT.HASH_KEY" + f",{batch_id}"
+        
+                hash_columns = result_set[0].asDict()[''INSERT_VALUE_COLUMNS'']
+
+                # Filter out the values in `ignore_cols`
+                hash_columns = (
+                    '',''.join([
+                        col for col in hash_columns.split('','') 
+                        if col not in [x.replace(x, f''BAT."{x}"'') for x in ignore_cols]
+                    ]) 
+                    if ignore_cols is not None 
+                    else hash_columns
+                )
+                
+            
+                merge_query_scd2 = f"""
+                MERGE INTO {tar_database}.{tar_schema}.{tar_table} MAS
+                USING
+                (SELECT ''UPD'' AS LOAD_METHOD,*,HASH({hash_columns}) AS HASH_KEY FROM {src_database}.{src_schema}.{src_table} BAT
+                UNION ALL
+                SELECT *EXCLUDE(MASTER_HASH_KEY) FROM (WITH NOT_MATCHING_VALUES AS
+                (SELECT ''INS'' AS LOAD_METHOD,BAT.*,HASH({hash_columns}) AS HASH_KEY,MAS.HASH_KEY AS MASTER_HASH_KEY FROM {src_database}.{src_schema}.{src_table} BAT
+                INNER JOIN {tar_database}.{tar_schema}.{tar_table} MAS
+                ON {join_keys}
+                WHERE ACTIVE_FLAG = ''Y'')
+                SELECT * FROM NOT_MATCHING_VALUES WHERE HASH_KEY != MASTER_HASH_KEY)) BAT
+                ON {join_keys} AND MAS.ACTIVE_FLAG = ''Y'' AND BAT.LOAD_METHOD = ''UPD''
+                WHEN MATCHED AND MAS.HASH_KEY != BAT.HASH_KEY THEN
+                UPDATE SET EFFECTIVE_END_DATE = DATEADD(millisecond, -1, CURRENT_TIMESTAMP), ACTIVE_FLAG = ''N'', AUDIT_UPDATED_DATETIME = DATEADD(millisecond, -1, CURRENT_TIMESTAMP), AUDIT_UPDATED_BY = ''ETL-U'', ETL_BATCH_ID = {batch_id}
+                WHEN NOT MATCHED THEN
+                INSERT ({insert_columns})
+                VALUES ({insert_value_columns});"""
+
+                # print(merge_query_scd2)
+    
+                merge_result = session.sql(merge_query_scd2).collect()
+                num_of_inserts = merge_result[0].asDict()[''number of rows inserted'']
+                num_of_updates = merge_result[0].asDict()[''number of rows updated'']
+                num_of_deletes = 0
+    
+                etl_load_status_dict[''INS_TGT_RECORDSCOUNT''] = num_of_inserts
+                etl_load_status_dict[''UPD_TGT_RECORDSCOUNT''] = num_of_updates
+                etl_load_status_dict[''STATUS''] = ''COMPLETED''
+
+
+            elif load_type == ''Append'':
+
+                '''''' Append Load ''''''
+
+                read_stg_tbl = session.table(f"{src_database}.{src_schema}.{src_table}")
+
+                src_record_count = read_stg_tbl.count()
+
+                insert_columns = result_set[0].asDict()[''INSERT_COLUMNS'']
+                
+                read_stg_tbl = read_stg_tbl.select(expr(insert_columns))
+
+                read_stg_tbl = read_stg_tbl.with_column("AUDIT_CREATED_DATETIME",expr("CURRENT_TIMESTAMP()::TIMESTAMP_NTZ"))
+                read_stg_tbl = read_stg_tbl.with_column("AUDIT_CREATED_BY",expr("''ETL-I''"))
+                read_stg_tbl = read_stg_tbl.with_column("ETL_BATCH_ID",expr(f"{batch_id}"))
+                
+                read_stg_tbl.write.mode(''append'').save_as_table(table_name=tar_table)
+
+                num_of_inserts = src_record_count
+                num_of_updates = 0
+                num_of_deletes = 0
+
+                etl_load_status_dict[''INS_TGT_RECORDSCOUNT''] = num_of_inserts
+                etl_load_status_dict[''UPD_TGT_RECORDSCOUNT''] = num_of_updates
+                etl_load_status_dict[''STATUS''] = ''COMPLETED''
+                
+
+            elif load_type == ''T&L'':
+
+                '''''' Truncate & Load ''''''
+
+                read_stg_tbl = session.table(f"{src_database}.{src_schema}.{src_table}")
+
+                src_record_count = read_stg_tbl.count()
+
+                session.sql(f"TRUNCATE TABLE {tar_table}").collect()
+
+                insert_columns = result_set[0].asDict()[''INSERT_COLUMNS'']
+
+                read_stg_tbl = read_stg_tbl.select(expr(insert_columns))
+
+                read_stg_tbl = read_stg_tbl.with_column("AUDIT_CREATED_DATETIME",expr("CURRENT_TIMESTAMP()::TIMESTAMP_NTZ"))
+                read_stg_tbl = read_stg_tbl.with_column("AUDIT_CREATED_BY",expr("''ETL-I''"))
+                read_stg_tbl = read_stg_tbl.with_column("ETL_BATCH_ID",expr(f"{batch_id}"))
+                
+                read_stg_tbl.write.mode(''append'').save_as_table(table_name=tar_table)
+
+                num_of_inserts = src_record_count
+                num_of_updates = 0
+                num_of_deletes = 0
+
+                etl_load_status_dict[''INS_TGT_RECORDSCOUNT''] = num_of_inserts
+                etl_load_status_dict[''UPD_TGT_RECORDSCOUNT''] = num_of_updates
+                etl_load_status_dict[''STATUS''] = ''COMPLETED''
+                    
+            update_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict},''UPDATE'')"
+            update_etl_loadstatus = session.sql(update_etl_loadstatus_query).collect()
+            
+            return f''Load Success for {tar_table}. Number of Inserts: {num_of_inserts} | Number of Updates: {num_of_updates} | Number of Deletes: {num_of_deletes}''
+        
+        except Exception as e:
+            tb = traceback.extract_tb(sys.exc_info()[2])
+    
+            # Get the last traceback entry (where the exception occurred)
+            filename, line_number, function_name, text = tb[-1]
+            
+            # Print the exception message and the line number
+            error_message = f"Exception: {e} on line {line_number}"
+            error_message = error_message.replace("''","")
+            
+            stage_status = ''FAILED''
+            etl_load_status_dict[''STATUS''] = stage_status
+            etl_load_status_dict[''ERROR_MESSAGE''] = error_message
+
+            update_etl_loadstatus_query = f"CALL SRVC_INTGRTN_CTRL.PRCS_CONFIG.SP_UPDATE_TBL_PRCS_EXEC_STATUS({etl_load_status_dict},''UPDATE'')"
+
+            update_etl_loadstatus = session.sql(update_etl_loadstatus_query).collect()
+
+            logging.ERROR();
+';
