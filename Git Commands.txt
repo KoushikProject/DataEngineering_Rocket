@@ -1,0 +1,26 @@
+Open Git bash and set git config:
+
+git config --global user.name "krangaraj1"
+
+git config --global user.email "Koushik.Rangarajan@mrcooper.com"  
+
+
+
+GIT Commands:
+------------------
+
+1. git clone <url>
+2. git pull
+3. git checkout -b feature_dev
+4. Make changes.
+5. git add . - stage the files
+6. git commit -m "initial msg" - commit and push
+7. Create PR
+
+
+If the master is ahead of feature_dev then need to merge master to feature_dev first.
+1. git checkout master
+2. git pull
+3. git checkout feature_dev
+4. git merge master 
+Now our master will be in sync with feature_dev branch. 
